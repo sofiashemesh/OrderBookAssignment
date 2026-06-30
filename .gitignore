@@ -1,0 +1,5 @@
+**/node_modules/
+**/.env
+claude_instructions.md
+**/dist/
+.DS_Store

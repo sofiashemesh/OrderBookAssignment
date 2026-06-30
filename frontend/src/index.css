@@ -1,0 +1,23 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+  Tabular-nums: forces all digits to occupy identical widths so that
+  high-frequency number updates never cause horizontal layout shifts.
+  Applied to any element carrying the .numeric class (price, amount, total columns).
+*/
+.numeric {
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+  Tailwind's animate-pulse defaults to 2s infinite. For the mid-price flash we
+  want a quick 350ms burst (spec: 300-400ms) that runs 3 cycles and stops, so
+  the color settles and the eye can track direction without persistent flicker.
+  Scoped to .mid-price-value so other animate-pulse usages are unaffected.
+*/
+.mid-price-value.animate-pulse {
+  animation-duration: 350ms;
+  animation-iteration-count: 3;
+}
