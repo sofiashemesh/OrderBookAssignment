@@ -20,8 +20,10 @@ export let isDirty = false;
 // comparison bugs like "9" > "10" are structurally impossible here.
 const numericComparator = (a, b) => a - b;
 
-const bidsTree = new BTree(undefined, numericComparator);
-const asksTree = new BTree(undefined, numericComparator);
+// let, not const — a rejected (crossed) snapshot must leave these exactly as
+// they are, but an accepted one replaces them wholesale (see processSnapshot).
+let bidsTree = new BTree(undefined, numericComparator);
+let asksTree = new BTree(undefined, numericComparator);
 
 // Live "price of the 10th-best level" per side. undefined while the book has
 // fewer than 10 levels. Refreshed surgically by refreshBoundary() — see that
@@ -67,8 +69,13 @@ function isVisible(price, boundary, isBids) {
 // Called on every (re)connect. Wipes stale state and rebuilds from a full book image.
 
 export function processSnapshot(message) {
-  bidsTree.clear();
-  asksTree.clear();
+  // Validate into temporary trees first — bidsTree/asksTree are never
+  // touched until we know the incoming snapshot is internally consistent.
+  // A rejected snapshot must leave whatever state we already have (or lack
+  // of it) completely untouched, so clearing the live trees happens only
+  // after validation passes, never before.
+  const tempBidsTree = new BTree(undefined, numericComparator);
+  const tempAsksTree = new BTree(undefined, numericComparator);
 
   // Skip zero/negative amounts here too — INX UAT sandbox occasionally sends
   // these in the snapshot itself, and inserting them would seed the tree with
@@ -80,13 +87,32 @@ export function processSnapshot(message) {
   for (const { price, amount } of message.buy) {
     if (Number(amount) <= 0) continue;
     if (isNaN(Number(price)) || Number(price) <= 0) continue;
-    bidsTree.set(Number(price), Number(amount));
+    tempBidsTree.set(Number(price), Number(amount));
   }
   for (const { price, amount } of message.sell) {
     if (Number(amount) <= 0) continue;
     if (isNaN(Number(price)) || Number(price) <= 0) continue;
-    asksTree.set(Number(price), Number(amount));
+    tempAsksTree.set(Number(price), Number(amount));
   }
+
+  // Crossed-book guard, layer 1 (snapshot-level). A snapshot claims to be
+  // one atomic, internally consistent view of the whole book, so unlike a
+  // single delta there's no "maybe it's just timing" excuse: if the best
+  // bid already meets or exceeds the best ask, the snapshot is
+  // self-contradictory and must be rejected outright rather than committed.
+  // maxKey()/minKey() are undefined only when a side is empty, in which
+  // case no crossing is possible.
+  const tempBestBid = tempBidsTree.maxKey();
+  const tempBestAsk = tempAsksTree.minKey();
+  if (tempBestBid !== undefined && tempBestAsk !== undefined && tempBestBid >= tempBestAsk) {
+    console.error(
+      `[orderBook] Snapshot rejected — crossed book: bestBid ${tempBestBid} >= bestAsk ${tempBestAsk}. Keeping existing state.`
+    );
+    return;
+  }
+
+  bidsTree = tempBidsTree;
+  asksTree = tempAsksTree;
 
   bidBoundaryPrice = refreshBoundary(bidsTree, true);
   askBoundaryPrice = refreshBoundary(asksTree, false);
@@ -193,19 +219,36 @@ export function initBroadcastLoop(wss) {
     if (!isDirty) return;
     if (bidsTree.size === 0 || asksTree.size === 0) return;
 
-    globalSequence++;
-
     const top10Bids = _takeTop10(bidsTree, true);
     const top10Asks = _takeTop10(asksTree, false);
 
     const bestBid = top10Bids[0];
     const bestAsk = top10Asks[0];
 
-    // Known limitation: spread is not unconditionally guaranteed positive.
-    // The negative-amount guard eliminates the observed UAT anomaly, but
-    // other synthetic crossed-book scenarios from the sandbox are possible.
-    // A production hardening step would reject any snapshot or delta that
-    // would leave bestBid.price >= bestAsk.price.
+    // Crossed-book guard, layer 2 (broadcast-level backstop). Layer 1
+    // rejects an internally-crossed snapshot outright (see processSnapshot),
+    // but deltas still apply to bidsTree/asksTree independently with no
+    // cross-side check, so the two sides can still briefly disagree on
+    // ordering. Skipping this one tick costs a single withheld broadcast;
+    // clearing the trees instead would empty the book and, via the
+    // size===0 guard above, silence broadcasts indefinitely until the next
+    // reconnect snapshot happens to arrive. A withheld tick is always the
+    // lesser harm.
+    if (bestBid.price >= bestAsk.price) {
+      console.warn(
+        '[orderBook] Crossed book detected at broadcast: bestBid', bestBid.price,
+        '>= bestAsk', bestAsk.price, '— skipping tick, keeping last known-good cache'
+      );
+      // isDirty deliberately stays true — the underlying state hasn't been
+      // resolved, so the next tick must re-check rather than assume the
+      // skip fixed anything.
+      return;
+    }
+
+    globalSequence++;
+
+    // bestBid.price < bestAsk.price is guaranteed by the check above, so
+    // spread is now guaranteed non-negative.
     const spread    = parseFloat((bestAsk.price - bestBid.price).toFixed(2));
     const midPrice  = parseFloat(((bestBid.price + bestAsk.price) / 2).toFixed(2));
     const bidVolume = parseFloat(top10Bids.reduce((s, r) => s + r.amount, 0).toFixed(4));
