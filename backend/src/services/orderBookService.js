@@ -1,43 +1,95 @@
 import { WebSocket } from 'ws';
+import sortedBtreePkg from 'sorted-btree';
+
+// sorted-btree ships as a CJS module that also sets `exports.__esModule =
+// true` internally. Node's native ESM/CJS interop doesn't special-case that
+// flag, so the default import resolves to the raw CJS module.exports object
+// rather than the BTree class itself — the actual class is one level deeper,
+// at `.default`. (Verified directly against the installed package; without
+// this unwrap `new BTree(...)` throws "BTree is not a constructor".)
+const BTree = sortedBtreePkg.default;
 
 // ─── Shared mutable state (ES module live bindings — importers always see latest) ───
 
 export let latestStatsCache = null;
 export let globalSequence = 0;
-
-export let bidsMap = {};
-export let asksMap = {};
-export let top10Bids = [];
-export let top10Asks = [];
 export let isDirty = false;
+
+// Numeric comparator — BTree keys stay real JS numbers (never coerced through
+// string keys the way plain-object properties are), so lexicographic
+// comparison bugs like "9" > "10" are structurally impossible here.
+const numericComparator = (a, b) => a - b;
+
+const bidsTree = new BTree(undefined, numericComparator);
+const asksTree = new BTree(undefined, numericComparator);
+
+// Live "price of the 10th-best level" per side. undefined while the book has
+// fewer than 10 levels. Refreshed surgically by refreshBoundary() — see that
+// function's comment for why this is never a once-per-tick snapshot.
+let bidBoundaryPrice;
+let askBoundaryPrice;
+
+// ─── Boundary Helpers ────────────────────────────────────────────────────────────────
+
+// Walks at most 10 nodes from the "best" end of the tree to read off the
+// 10th-best price. Only called from the two call sites in _applyDelta / the
+// snapshot handler, i.e. surgically, right after a delta is known to have
+// actually changed top-10 membership — never on every incoming delta. Calling
+// it unconditionally would still be bounded (O(log n + 10), never O(n)), but
+// it would do real work on every deep-book delta for no observable benefit,
+// so it's gated behind the visibility check instead.
+function refreshBoundary(tree, isBids) {
+  if (tree.size < 10) return undefined;
+  const iterator = isBids ? tree.entriesReversed() : tree.entries();
+  let boundary;
+  let count = 0;
+  for (const [price] of iterator) {
+    boundary = price;
+    count++;
+    if (count === 10) break;
+  }
+  return boundary;
+}
+
+// Fewer than 10 total levels means there's no boundary yet — every existing
+// price is trivially part of the visible top 10, so everything qualifies.
+// The >= / <= (deliberately not > / <) matter: a quantity-only change at a
+// price that sits EXACTLY on the current 10th-best level doesn't move any
+// price into or out of the top 10, but it does change a number the UI is
+// currently rendering for that row (amount/total/depthPct) — so it must
+// still flip isDirty. Strict inequality would silently swallow that update.
+function isVisible(price, boundary, isBids) {
+  if (boundary === undefined) return true;
+  return isBids ? price >= boundary : price <= boundary;
+}
 
 // ─── Snapshot Handler ────────────────────────────────────────────────────────────────
 // Called on every (re)connect. Wipes stale state and rebuilds from a full book image.
 
 export function processSnapshot(message) {
-  bidsMap = {};
-  asksMap = {};
+  bidsTree.clear();
+  asksTree.clear();
 
-  // Keys cast to Number so snapshot entries ("62450.00") and subsequent delta
-  // entries (62450) resolve to the same string key "62450" in the plain object,
-  // preventing phantom duplicate price rows after the first delta cycle.
+  // Skip zero/negative amounts here too — INX UAT sandbox occasionally sends
+  // these in the snapshot itself, and inserting them would seed the tree with
+  // the same malformed levels the delta-side guard exists to keep out.
+  //
+  // Guard against malformed price data from upstream — NaN keys break
+  // BTree's comparator total-order assumption and can silently corrupt the
+  // tree's internal structure for all subsequent operations.
   for (const { price, amount } of message.buy) {
-    bidsMap[Number(price)] = Number(amount);
+    if (Number(amount) <= 0) continue;
+    if (isNaN(Number(price)) || Number(price) <= 0) continue;
+    bidsTree.set(Number(price), Number(amount));
   }
   for (const { price, amount } of message.sell) {
-    asksMap[Number(price)] = Number(amount);
+    if (Number(amount) <= 0) continue;
+    if (isNaN(Number(price)) || Number(price) <= 0) continue;
+    asksTree.set(Number(price), Number(amount));
   }
 
-  // One-time O(n) sort to seed the top-10 caches from the full map.
-  top10Bids = Object.entries(bidsMap)
-    .map(([p, a]) => ({ price: Number(p), amount: Number(a) }))
-    .sort((a, b) => b.price - a.price)
-    .slice(0, 10);
-
-  top10Asks = Object.entries(asksMap)
-    .map(([p, a]) => ({ price: Number(p), amount: Number(a) }))
-    .sort((a, b) => a.price - b.price)
-    .slice(0, 10);
+  bidBoundaryPrice = refreshBoundary(bidsTree, true);
+  askBoundaryPrice = refreshBoundary(asksTree, false);
   isDirty = true;
 }
 
@@ -49,68 +101,88 @@ export function processDelta(message) {
   const numAmount = Number(amount);
 
   if (side === 'buy') {
-    _applyDelta(bidsMap, 'bids', numPrice, numAmount);
+    _applyDelta(bidsTree, true, numPrice, numAmount);
   } else {
-    _applyDelta(asksMap, 'asks', numPrice, numAmount);
+    _applyDelta(asksTree, false, numPrice, numAmount);
   }
 }
 
-function _applyDelta(map, side, numPrice, numAmount) {
-  const isBids = side === 'bids';
+function _applyDelta(tree, isBids, numPrice, numAmount) {
+  // Guard against malformed price data from upstream — NaN keys break
+  // BTree's comparator total-order assumption and can silently corrupt the
+  // tree's internal structure for all subsequent operations.
+  if (isNaN(numPrice) || numPrice <= 0) return;
+
+  // INX UAT sandbox occasionally sends negative amounts as a deletion signal
+  // rather than 0 — guard against this to prevent crossed books and negative
+  // spreads.
+  if (numAmount < 0) {
+    numAmount = 0;
+  }
 
   if (numAmount === 0) {
-    delete map[numPrice];
+    // Visibility MUST be captured before mutating the tree. tree.size and
+    // tree contents after delete() describe the book AFTER this price is
+    // already gone, which is the wrong state to judge a PRE-deletion event
+    // against — e.g. a deletion that empties the tree down to 9 levels would
+    // make isVisible() trivially true post-delete (boundary undefined) even
+    // if the deleted price was actually deep outside the old top 10. Checking
+    // first, against the boundary as it stood before this delta, avoids that
+    // false positive.
+    const boundary = isBids ? bidBoundaryPrice : askBoundaryPrice;
+    const wasVisible = isVisible(numPrice, boundary, isBids);
 
-    // Deletion fallback: if the removed price was inside the cached top-10, the
-    // cached slice is now stale and must be rebuilt. We accept an isolated O(n)
-    // scan here because deletions hitting the top-10 are rare and must be correct.
-    const cachedArray = isBids ? top10Bids : top10Asks;
-    const wasInTop10 = cachedArray.some(r => r.price === numPrice);
-    if (wasInTop10) {
-      _rebuildTop10(map, isBids);
+    // delete() returns false when the price was never present in the tree
+    // (e.g. a duplicate or late zero-amount delta for a level already
+    // removed). That never touched the book, so it must not flip isDirty or
+    // trigger a boundary refresh — this is the deletion false-positive guard.
+    const existed = tree.delete(numPrice);
+    if (!existed) return;
+
+    if (wasVisible) {
+      if (isBids) {
+        bidBoundaryPrice = refreshBoundary(tree, true);
+      } else {
+        askBoundaryPrice = refreshBoundary(tree, false);
+      }
       isDirty = true;
     }
-    // Price was outside the top-10 — no visible change, skip all work.
+    // Price was outside the visible top 10 — no visible change, skip all work.
     return;
   }
 
-  map[numPrice] = numAmount;
+  tree.set(numPrice, numAmount);
 
-  // Lazy evaluation: only sort & push when the incoming price can affect the
-  // visible top-10 slice. Prices outside the boundary are silently discarded,
-  // protecting the Event Loop from unnecessary work on every delta.
-  const cachedArray = isBids ? top10Bids : top10Asks;
-  const withinBoundary = isBids
-    ? (cachedArray.length < 10 || numPrice >= cachedArray[cachedArray.length - 1].price)
-    : (cachedArray.length < 10 || numPrice <= cachedArray[cachedArray.length - 1].price);
+  // Lazy evaluation: only refresh the boundary / flip isDirty when this price
+  // can affect the visible top-10 slice. Deep-book prices are silently
+  // discarded here, protecting both the Event Loop and the network from
+  // needless broadcasts on invisible changes.
+  const boundary = isBids ? bidBoundaryPrice : askBoundaryPrice;
+  const visible = tree.size <= 10 || isVisible(numPrice, boundary, isBids);
 
-  if (!withinBoundary) return;
-
-  // Deduplicate, push, sort, enforce max-10.
-  let updated = cachedArray.filter(r => r.price !== numPrice);
-  updated.push({ price: numPrice, amount: numAmount });
-  updated.sort(isBids ? (a, b) => b.price - a.price : (a, b) => a.price - b.price);
-  updated = updated.slice(0, 10);
-
-  if (isBids) {
-    top10Bids = updated;
-  } else {
-    top10Asks = updated;
+  if (visible) {
+    if (isBids) {
+      bidBoundaryPrice = refreshBoundary(tree, true);
+    } else {
+      askBoundaryPrice = refreshBoundary(tree, false);
+    }
+    isDirty = true;
   }
-  isDirty = true;
 }
 
-function _rebuildTop10(map, isBids) {
-  const rebuilt = Object.entries(map)
-    .map(([p, a]) => ({ price: Number(p), amount: Number(a) }))
-    .sort(isBids ? (a, b) => b.price - a.price : (a, b) => a.price - b.price)
-    .slice(0, 10);
+// ─── Top-10 Extraction ───────────────────────────────────────────────────────────────
+// Bounded walk (never more than 10 nodes) straight off the always-sorted tree.
+// Because the tree never needs rebuilding, this replaces both the old
+// incrementally-maintained cache array AND its O(n) deletion-fallback rebuild.
 
-  if (isBids) {
-    top10Bids = rebuilt;
-  } else {
-    top10Asks = rebuilt;
+function _takeTop10(tree, isBids) {
+  const iterator = isBids ? tree.entriesReversed() : tree.entries();
+  const out = [];
+  for (const [price, amount] of iterator) {
+    out.push({ price, amount });
+    if (out.length === 10) break;
   }
+  return out;
 }
 
 // ─── Broadcast Loop (100ms) ──────────────────────────────────────────────────────────
@@ -119,13 +191,21 @@ function _rebuildTop10(map, isBids) {
 export function initBroadcastLoop(wss) {
   setInterval(() => {
     if (!isDirty) return;
-    if (top10Bids.length === 0 || top10Asks.length === 0) return;
+    if (bidsTree.size === 0 || asksTree.size === 0) return;
 
     globalSequence++;
+
+    const top10Bids = _takeTop10(bidsTree, true);
+    const top10Asks = _takeTop10(asksTree, false);
 
     const bestBid = top10Bids[0];
     const bestAsk = top10Asks[0];
 
+    // Known limitation: spread is not unconditionally guaranteed positive.
+    // The negative-amount guard eliminates the observed UAT anomaly, but
+    // other synthetic crossed-book scenarios from the sandbox are possible.
+    // A production hardening step would reject any snapshot or delta that
+    // would leave bestBid.price >= bestAsk.price.
     const spread    = parseFloat((bestAsk.price - bestBid.price).toFixed(2));
     const midPrice  = parseFloat(((bestBid.price + bestAsk.price) / 2).toFixed(2));
     const bidVolume = parseFloat(top10Bids.reduce((s, r) => s + r.amount, 0).toFixed(4));
